@@ -2,7 +2,7 @@
 //! print the calibration chart.
 
 use crate::job::{Flow, Job, Output, Serial, StripJob};
-use crate::palette::{Palette, PaletteMode, PaletteOverrides, Rgb};
+use crate::palette::{Palette, PaletteMode, PaletteSettings, Rgb};
 use crate::pitch::Pitch;
 use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Parser, ValueEnum};
@@ -168,6 +168,22 @@ struct PaletteArgs {
     /// Purple overprint (bands 2 and 3) reference colour; defaults to an estimate from the two inks
     #[arg(long, value_name = "RGB", value_parser = parse_colour, help_heading = "Palette")]
     purple: Option<Rgb>,
+
+    /// Also print with the ribbon parked between two bands (ESC K 4-6): three more colours, off by default because each adds a ribbon move to every pass; the three half colours below are estimates until you measure them with test-strip
+    #[arg(long, help_heading = "Palette")]
+    halves: bool,
+
+    /// Half between bands 1 and 2 reference colour (needs --halves)
+    #[arg(long, value_name = "RGB", value_parser = parse_colour, requires = "halves", help_heading = "Palette")]
+    half12: Option<Rgb>,
+
+    /// Half between bands 1 and 3 reference colour (needs --halves)
+    #[arg(long, value_name = "RGB", value_parser = parse_colour, requires = "halves", help_heading = "Palette")]
+    half13: Option<Rgb>,
+
+    /// Half between bands 2 and 3 reference colour (needs --halves)
+    #[arg(long, value_name = "RGB", value_parser = parse_colour, requires = "halves", help_heading = "Palette")]
+    half23: Option<Rgb>,
 }
 
 /// Parses `#RRGGBB` or `R,G,B` (0-255 each).
@@ -249,9 +265,9 @@ impl From<PrintingArgs> for Printing {
     }
 }
 
-impl From<PaletteArgs> for PaletteOverrides {
+impl From<PaletteArgs> for PaletteSettings {
     fn from(a: PaletteArgs) -> Self {
-        PaletteOverrides {
+        PaletteSettings {
             white: a.white,
             black: a.black,
             band1: a.band1,
@@ -260,6 +276,10 @@ impl From<PaletteArgs> for PaletteOverrides {
             orange: a.orange,
             green: a.green,
             purple: a.purple,
+            halves: a.halves,
+            half12: a.half12,
+            half13: a.half13,
+            half23: a.half23,
         }
     }
 }
@@ -349,6 +369,21 @@ mod tests {
         assert_eq!(j.palette.display_rgb(Some(4)), [255, 128, 0]);
         assert_eq!(j.palette.display_rgb(Some(5)), [0, 128, 0]);
         assert_eq!(j.palette.display_rgb(Some(6)), [10, 20, 30]);
+    }
+
+    /// The in-between ribbon positions are an opt-in: the default palette has
+    /// no halves, and the half colour flags are refused without `--halves`.
+    #[test]
+    fn halves_are_opt_in() {
+        let off = job(&["a.png", "kcmy"]).unwrap();
+        assert!((7..=9).all(|code| !off.palette.has(Some(code))));
+
+        let on = job(&["a.png", "kcmy", "--halves", "--half13", "10,20,30"]).unwrap();
+        assert!((7..=9).all(|code| on.palette.has(Some(code))));
+        assert_eq!(on.palette.display_rgb(Some(8)), [10, 20, 30]);
+
+        assert!(job(&["a.png", "kcmy", "--half12", "10,20,30"]).is_err());
+        assert!(strip(&["kbry", "--halves"]).unwrap().palette.has(Some(9)));
     }
 
     #[test]

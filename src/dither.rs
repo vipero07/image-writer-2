@@ -83,7 +83,7 @@ fn dither_row(curr: &mut [Rgb], mut next: Option<&mut [Rgb]>, palette: &Palette,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::palette::{PaletteMode, PaletteOverrides};
+    use crate::palette::{PaletteMode, PaletteSettings};
 
     struct FlatStream {
         width: usize,
@@ -134,7 +134,7 @@ mod tests {
     }
 
     fn palette(mode: PaletteMode, gamma: f32) -> Palette {
-        Palette::new(mode, &PaletteOverrides::default(), gamma)
+        Palette::new(mode, &PaletteSettings::default(), gamma)
     }
 
     fn run(width: usize, height: usize, gray: u8, palette: &Palette) -> Collect {
@@ -353,13 +353,13 @@ mod tests {
         for name in ["macaw.jpg", "bulb_fields.jpg", "blue_marble.jpg", "mona_lisa.jpg", "fruit_basket.jpg"] {
             let (width, height, rgb) = fixture(name);
             for mode in [PaletteMode::Kcmy, PaletteMode::Kbry] {
-                for gamma in [1.0, 2.2] {
-                    let palette = palette(mode, gamma);
+                for (gamma, halves) in [(1.0, false), (2.2, false), (1.0, true), (2.2, true)] {
+                    let palette = Palette::new(mode, &PaletteSettings { halves, ..Default::default() }, gamma);
                     let mut stream = ImageStream { width, height, rgb: rgb.clone(), row: 0 };
                     let mut sink = Collect::default();
                     dither(&mut stream, &palette, &mut sink).unwrap();
                     let expected = reference_dots(width, height, &rgb, &palette);
-                    assert!(sink.dots == expected, "{name} {mode:?} gamma {gamma}: streaming differs from the reference");
+                    assert!(sink.dots == expected, "{name} {mode:?} gamma {gamma} halves {halves}: streaming differs from the reference");
                 }
             }
         }

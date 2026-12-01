@@ -6,12 +6,12 @@ Prints images on an Apple ImageWriter II colour ribbon, either Apple's cyan/mage
 
 ```
 image ──► RGB rows ──► fit to dots ──► gamut map ──► Floyd–Steinberg ──► per-pixel band ──► 8-row stripe ──► 1-bit plane per band ──► bytes
- (PNG/JPEG/BMP/raw)   (pitch, --dpi)   (into palette hull)  (one row at a time)  (nearest of 8 colours)  (8 rows)       (one pass per band)     (file or serial)
+ (PNG/JPEG/BMP/raw)   (pitch, --dpi)   (into palette hull)  (one row at a time)  (nearest palette colour)  (8 rows)       (one pass per band)     (file or serial)
 ```
 
 1. **Decode to a raster.** PNG, JPEG and BMP are decoded to 8-bit RGB. Raw 24-bit RGB files are read as-is (see [Raw input](#raw-input)). Alpha is composited over white paper.
 2. **Stream rows and fit the printer's dots.** PNGs and raw files are read one row at a time. JPEG and BMP are decoded fully into memory first, then fed row by row. Rows are resampled by area averaging to the printer's dot grid, whose horizontal and vertical densities differ (see [Size and pitch](#size-and-pitch)).
-3. **Map into the gamut.** The ribbon can only approximate colours inside the convex hull of its eight palette colours (what dithering can average to). Each source colour outside it is moved to the nearest point of the hull, so a colour like saturated green on `kcmy` dithers between cyan and yellow instead of collapsing to black. With `--gamma` set (see [Gamma](#gamma)), source and palette colours are first converted to light intensity, and steps 3 and 4 work on that.
+3. **Map into the gamut.** The ribbon can only approximate colours inside the convex hull of its palette colours (eight, or eleven with `--halves`) (what dithering can average to). Each source colour outside it is moved to the nearest point of the hull, so a colour like saturated green on `kcmy` dithers between cyan and yellow instead of collapsing to black. With `--gamma` set (see [Gamma](#gamma)), source and palette colours are first converted to light intensity, and steps 3 and 4 work on that.
 4. **Quantize with Floyd–Steinberg.** Each pixel is snapped to the nearest palette colour by squared RGB distance. The error is pushed right (7/16) and to the three pixels below (3/16, 5/16, 1/16). Only the current row and the next row are held in memory. Diffusion runs left to right on every row (no serpentine scan).
 5. **Cut into 8-row stripes.** The print head is 8 dots tall in graphics mode, so every 8 dithered rows form one stripe.
 6. **Split into 1-bit planes.** For each ribbon band (0–3) that has at least one dot in the stripe, the stripe becomes one byte per column: one bit per row, top row in the least significant bit (the Technical Reference: bit 0 is the top dot of the column, bit 7 the bottom). A set bit means "strike this dot with this band". Paper-coloured pixels set no bit in any plane; an overprint dot sets its bit in the planes of both its bands.
@@ -97,7 +97,7 @@ The ribbon has four bands, selected with `ESC K 0`–`3`. Two ribbons are suppor
 | 2 | magenta `236,0,140` | red `225,30,30` |
 | 3 | cyan `0,174,239` | blue `30,85,235` |
 
-**Overprints.** The printer can strike one dot with two bands: orange (bands 1 and 2), green (bands 1 and 3) and purple (bands 2 and 3), which the manual gives as `ESC K 4`, `5` and `6`. They reach colours the bands alone can't: on `kcmy` real reds, oranges, greens and blues; on `kbry` oranges, greens and purples. The program makes them itself, by striking the dot in both bands' passes, rather than sending `ESC K 4`–`6`, which would make the printer change the ribbon again on every line.
+**Overprints.** The program can strike one dot with two bands: orange (bands 1 and 2), green (bands 1 and 3) and purple (bands 2 and 3). They reach colours the bands alone can't: on `kcmy` real reds, oranges, greens and blues; on `kbry` oranges, greens and purples. The program makes them itself, by striking the dot in both bands' passes, so they cost no extra ribbon moves. (They are not the printer's `ESC K 4`–`6`, which park the ribbon between two bands; see [Halves](#halves---halves-optional).)
 
 What an overprint looks like depends on the two inks, and the program only estimates it: the product of the two ink colours (as if each were a filter), lightened by 20% because the second ink only partly covers the first. With the default ink colours that gives:
 
@@ -107,9 +107,34 @@ What an overprint looks like depends on the two inks, and the program only estim
 | green (bands 1 + 3) | `51,183,51` | `75,116,51` |
 | purple (bands 2 + 3) | `51,51,156` | `72,59,73` |
 
-An overprint's two bands strike at different times, not together: the first band's pass puts down its half of the dot, the page is retracted, and the second band's pass strikes the same dot later (yellow first, then magenta or red, then cyan or blue). That keeps the ribbon changes at four per image, but the two halves line up only as well as the printer's reverse line feed does. Sending `ESC K 4`–`6` instead would have the printer overprint the second band itself, which should line up better but would change the ribbon on every line.
+An overprint's two bands strike at different times, not together: the first band's pass puts down its half of the dot, the page is retracted, and the second band's pass strikes the same dot later (yellow first, then magenta or red, then cyan or blue). That keeps the ribbon changes at four per image, but the two halves line up only as well as the printer's reverse line feed does.
 
 To replace the estimates with real colours, print the calibration chart and measure it (`test-strip`, below), then pass the results as `--orange`, `--green` and `--purple`. They apply to whichever ribbon you selected, like `--band1`–`--band3`. The `kbry` green and purple are the ones most worth measuring: with no cyan or green ink, greens and turquoise on that ribbon depend almost entirely on how bright yellow-over-blue really prints.
+
+#### Halves: `--halves` (optional)
+
+The printer can also park the ribbon between two bands (`ESC K 4`, `5` and `6`, between bands 1 and 2, 1 and 3, and 2 and 3) so a dot is struck by part of each ink. `--halves` adds those three positions to the palette as three more colours, which are lighter tints of the inks they sit between. They are **off by default**: with the flag absent the program sends exactly the same bytes as before, and never uses `ESC K 4`–`6`.
+
+```
+iw2_dither photo.png kcmy --halves -o photo.prn
+```
+
+What they do and cost, measured on the test photos:
+
+- **Smoother dithering.** The halves add in-between tints, so the dithering needs fewer speckled dots, and the local average error dropped by 5–25% on most photos (it rose slightly on one `kbry` photo).
+- **No new colours.** The halves lie inside the range the bands and overprints already reach, so colours that were unreachable before (kbry turquoise, say) stay unreachable.
+- **More ribbon moves.** Each image uses up to seven ribbon positions instead of four, so a photo goes from 4 ribbon changes and 3 page retracts to 7 and 6. That is the extra ribbon movement `--halves` costs, and why it is opt-in. The printed file grows by about 70%.
+- **Strike order.** Positions run in the order band 1, halves 1+2 and 1+3, band 2, half 2+3, band 3, black, so every position that uses yellow goes before the others.
+
+The program only estimates what a half looks like: the average light of its two inks. With the default ink colours:
+
+| Half | `kcmy` | `kbry` |
+| --- | --- | --- |
+| bands 1 + 2 | `246,177,102` | `241,177,22` |
+| bands 1 + 3 | `186,211,174` | `187,184,171` |
+| bands 2 + 3 | `172,127,197` | `165,65,172` |
+
+Whether the head really lands midway, and what ink it picks up there, is unmeasured. `test-strip --halves` prints the three halves on a second row of the chart so you can measure them, and `--half12`, `--half13` and `--half23` replace the estimates (they are only accepted together with `--halves`).
 
 The two ribbons differ only in reference colours; the commands emitted are identical. The dithering is the same too, but what each can reach is not: a `kbry` ribbon has no cyan, magenta or green band, so turquoise prints as a deeper blue and magentas lean red; a `kcmy` ribbon has no true red or blue band, so those come from overprints. In both cases colours the ribbon can't reach are pulled to the nearest reachable colour first, and the dots then average to that. Bands are struck lightest ink first so a band isn't contaminated by ink already on the paper: `ESC K 1`, `2`, `3`, then black (`0`). Real ribbons vary with age and ink, so `--white`, `--black` and `--band1`–`--band3` replace a reference colour (`R,G,B` or `#RRGGBB`) to make dithering match what the ribbon actually prints:
 
@@ -124,9 +149,9 @@ iw2_dither test-strip kbry --serial COM3
 iw2_dither test-strip kcmy -o strip.prn
 ```
 
-`test-strip` prints one solid one-inch patch for each colour the ribbon can print, left to right: paper (nothing printed), black, band 1, band 2, band 3, orange, green, purple. The patches are struck with the raw `ESC K` codes rather than dithered, so they show what each band and overprint really looks like whatever the palette says, and the overprint patches are printed the same way a photo's are (two passes with the page retracted between). It takes the same ribbon, output (`-o`, `--serial`, `--preview`), `--pitch`, `--pass-rows` and palette options as printing an image; `--preview` draws the palette's current estimates.
+`test-strip` prints one solid one-inch patch for each colour the ribbon can print, left to right: paper (nothing printed), black, band 1, band 2, band 3, orange, green, purple. With `--halves` a second row follows with the three halves (between bands 1 and 2, 1 and 3, 2 and 3), after a gap. The patches are struck with the raw `ESC K` codes rather than dithered, so they show what each band, overprint and half really looks like whatever the palette says, and the overprint patches are printed the same way a photo's are (two passes with the page retracted between). It takes the same ribbon, output (`-o`, `--serial`, `--preview`), `--pitch`, `--pass-rows` and palette options as printing an image; `--preview` draws the palette's current estimates.
 
-Scan or photograph the print under even light, read the colour in the middle of each patch, and give the three overprints (and any band that looks off) back as `--orange 240,60,50`, `--green 60,170,60`, `--purple 90,60,150`.
+Scan or photograph the print under even light, read the colour in the middle of each patch, and give the three overprints (and any band that looks off) back as `--orange 240,60,50`, `--green 60,170,60`, `--purple 90,60,150`. If you use `--halves`, do the same for the halves with `--half12`, `--half13` and `--half23`.
 
 ### Raw input
 

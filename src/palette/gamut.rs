@@ -1,7 +1,7 @@
 //! The set of colours a ribbon can approximate by dithering: the convex hull
 //! of its palette. Internal to the palette module.
 
-use super::{PaletteEntry, Rgb, COLOURS};
+use super::{PaletteEntry, Rgb};
 
 /// A simplex in 3-D colour space has at most 4 vertices.
 const MAX_VERTICES: usize = 4;
@@ -81,15 +81,15 @@ impl Gamut {
     /// Builds a simplex for every affinely independent subset of 1 to 4
     /// palette colours. The nearest hull point to any outside colour is the
     /// projection onto one of them, so enumerating all of them is exact.
-    pub fn new(palette: &[PaletteEntry; COLOURS]) -> Self {
+    pub fn new(palette: &[PaletteEntry]) -> Self {
         let pts: Vec<[f64; 3]> = palette
             .iter()
             .map(|e| [e.rgb.r as f64, e.rgb.g as f64, e.rgb.b as f64])
             .collect();
 
         let mut simplices = Vec::new();
-        for mask in 1u32..(1 << COLOURS) {
-            let idx: Vec<usize> = (0..COLOURS).filter(|i| mask >> i & 1 == 1).collect();
+        for mask in 1u32..(1 << palette.len()) {
+            let idx: Vec<usize> = (0..palette.len()).filter(|i| mask >> i & 1 == 1).collect();
             if idx.len() > MAX_VERTICES {
                 continue;
             }
@@ -160,11 +160,11 @@ impl Gamut {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{reference_colours, PaletteMode, PaletteOverrides};
+    use super::super::{reference_colours, PaletteMode, PaletteSettings};
     use super::*;
 
-    fn entries(mode: PaletteMode) -> [PaletteEntry; COLOURS] {
-        reference_colours(mode, &PaletteOverrides::default())
+    fn entries(mode: PaletteMode, halves: bool) -> Vec<PaletteEntry> {
+        reference_colours(mode, &PaletteSettings { halves, ..Default::default() })
     }
 
     /// Reachable colours (palette entries and mixes of them) must pass
@@ -172,8 +172,8 @@ mod tests {
     /// away than the nearest single palette colour.
     #[test]
     fn projection_is_nearest_point_of_palette_hull() {
-        for mode in [PaletteMode::Kcmy, PaletteMode::Kbry] {
-            let palette = entries(mode);
+        for (mode, halves) in [(PaletteMode::Kcmy, false), (PaletteMode::Kbry, false), (PaletteMode::Kcmy, true), (PaletteMode::Kbry, true)] {
+            let palette = entries(mode, halves);
             let gamut = Gamut::new(&palette);
 
             for a in &palette {
@@ -183,7 +183,7 @@ mod tests {
                         g: (a.rgb.g + b.rgb.g) / 2.0,
                         b: (a.rgb.b + b.rgb.b) / 2.0,
                     };
-                    assert!(gamut.project(mix).dist_sq(mix) < 1e-3, "{mode:?}: reachable colour moved");
+                    assert!(gamut.project(mix).dist_sq(mix) < 1e-3, "{mode:?} halves {halves}: reachable colour moved");
                 }
             }
 
@@ -193,8 +193,8 @@ mod tests {
                         let c = Rgb::from_u8(r, g, b);
                         let p = gamut.project(c);
                         let nearest = palette.iter().map(|e| c.dist_sq(e.rgb)).fold(f32::INFINITY, f32::min);
-                        assert!(c.dist_sq(p) <= nearest + 1e-2, "{mode:?}: ({r},{g},{b}) projected farther than nearest palette colour");
-                        assert!(gamut.project(p).dist_sq(p) < 1e-2, "{mode:?}: ({r},{g},{b}) projection is not inside the hull");
+                        assert!(c.dist_sq(p) <= nearest + 1e-2, "{mode:?} halves {halves}: ({r},{g},{b}) projected farther than nearest palette colour");
+                        assert!(gamut.project(p).dist_sq(p) < 1e-2, "{mode:?} halves {halves}: ({r},{g},{b}) projection is not inside the hull");
                     }
                 }
             }

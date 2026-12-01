@@ -1,7 +1,7 @@
 //! The unit the print head works in: a stripe of dithered rows, plus the
 //! sinks that consume stripes (ImageWriter printer bytes, PNG preview).
 
-use crate::palette::{bands_of, Band, Palette, BANDS, PASS_ORDER};
+use crate::palette::{bands_of, Band, Palette, PASS_ORDER, POSITIONS};
 use crate::pitch::{Pitch, VERTICAL_DPI};
 use anyhow::{bail, Context, Result};
 use std::io::Write;
@@ -68,14 +68,16 @@ pub struct PrinterSetup {
     pub pass_rows: Option<usize>,
 }
 
-/// Writes ImageWriter II graphics commands to `out`, one ribbon band at a
-/// time.
+/// Writes ImageWriter II graphics commands to `out`, one `ESC K` position at
+/// a time.
 ///
 /// Shifting the ribbon is slow and wears the mechanism, so the ribbon is not
-/// changed for every stripe. Instead one band strikes a whole run of stripes
-/// (a pass), the paper is retracted with reverse line feeds, and the next
-/// band strikes the same rows. A run is the whole image unless `pass_rows`
-/// limits it, which a SheetFeeder needs: it retracts at most 1/2 inch.
+/// changed for every stripe. Instead one position (a band, or with halves one
+/// of `ESC K 4`..`6` between two bands) strikes a whole run of stripes (a
+/// pass), the paper is retracted with reverse line feeds, and the next
+/// position strikes the same rows. An overprint dot is struck in the passes of
+/// both its bands. A run is the whole image unless `pass_rows` limits it,
+/// which a SheetFeeder needs: it retracts at most 1/2 inch.
 ///
 /// Before the first run: `ESC Z` opens the switch that adds a line feed after
 /// each carriage return, `ESC n`/`N`/`E`/... selects the pitch, `ESC T 16`
@@ -91,8 +93,8 @@ pub struct Printer<W: Write> {
     /// Stripes per run; `None` for the whole image.
     run_stripes: Option<usize>,
     started: bool,
-    /// Packed columns per band for each stripe of the current run.
-    pending: Vec<[Option<Vec<u8>>; BANDS]>,
+    /// Packed columns per `ESC K` position for each stripe of the current run.
+    pending: Vec<[Option<Vec<u8>>; POSITIONS]>,
 }
 
 impl<W: Write> Printer<W> {
@@ -153,7 +155,7 @@ impl<W: Write> Printer<W> {
 impl<W: Write> StripeSink for Printer<W> {
     fn stripe(&mut self, stripe: &Stripe) -> Result<()> {
         let width = stripe.width();
-        let mut planes: [Option<Vec<u8>>; BANDS] = std::array::from_fn(|_| None);
+        let mut planes: [Option<Vec<u8>>; POSITIONS] = std::array::from_fn(|_| None);
         for (row_index, row) in stripe.rows().iter().enumerate() {
             let bit = 1u8 << row_index;
             for (x, &dot) in row.iter().enumerate() {
@@ -370,7 +372,7 @@ mod tests {
 
         let mut expected = Vec::new();
         for (s, stripe) in stripes.iter().enumerate() {
-            for band in 0..BANDS as u8 {
+            for band in 0..POSITIONS as u8 {
                 if let Some(column) = expected_column(stripe, band) {
                     expected.push((band, s as i32, column));
                 }
@@ -392,6 +394,18 @@ mod tests {
             assert_eq!(decoded.paper, 3, "pass_rows {pass_rows:?}");
             assert_eq!(decoded.shifts, shifts, "pass_rows {pass_rows:?}");
         }
+    }
+
+    /// A half (codes 7 to 9) is struck once at its parked `ESC K 4`..`6`
+    /// position, not in the passes of its two bands, and struck after the
+    /// yellow pass and before black.
+    #[test]
+    fn halves_are_struck_at_their_own_ribbon_position() {
+        let stripes = stripes_from(&[vec![Some(1), Some(7), Some(9), Some(0)]]);
+        let decoded = decode(&print(&stripes, None));
+        assert_eq!(decoded.shifts, vec![1, 4, 6, 0]);
+        let columns: Vec<(u8, Vec<u8>)> = decoded.strikes.iter().map(|(band, _, col)| (*band, col.clone())).collect();
+        assert_eq!(columns, vec![(1, vec![1, 0, 0, 0]), (4, vec![0, 1, 0, 0]), (6, vec![0, 0, 1, 0]), (0, vec![0, 0, 0, 1])]);
     }
 
     #[test]

@@ -89,7 +89,7 @@ pub fn run(job: Job) -> Result<()> {
 /// Prints the calibration chart to the chosen output.
 pub fn run_test_strip(job: StripJob) -> Result<()> {
     let setup = PrinterSetup { pitch: job.pitch, pass_rows: job.pass_rows };
-    with_sink(job.output, &job.palette, setup, |sink| chart::print(sink, job.pitch))
+    with_sink(job.output, &job.palette, setup, |sink| chart::print(sink, job.pitch, &job.palette))
 }
 
 /// Builds the stripe sink for `output` and hands it to `feed`, which sends
@@ -133,14 +133,14 @@ fn open_serial(serial: &Serial) -> Result<Box<dyn serialport::SerialPort>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::palette::{PaletteMode, PaletteOverrides};
+    use crate::palette::{PaletteMode, PaletteSettings};
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("iw2_job_{}_{name}", std::process::id()))
     }
 
     fn kcmy() -> Palette {
-        Palette::new(PaletteMode::Kcmy, &PaletteOverrides::default(), 1.0)
+        Palette::new(PaletteMode::Kcmy, &PaletteSettings::default(), 1.0)
     }
 
     /// A job over a raw RGB file at the default pitch, one pixel per dot.
@@ -243,6 +243,25 @@ mod tests {
         assert_eq!(count(b"\x1Br"), 3);
         // 9 stripes, each with ink in all 4 bands, 576 dots wide at 72 dpi.
         assert_eq!(count(b"\x1BG0576"), 36);
+        std::fs::remove_file(output).unwrap();
+    }
+
+    /// With halves the chart gains a second row of three squares struck at
+    /// `ESC K 4`..`6`: seven ribbon positions in all, and a retract between
+    /// each. Row one still strikes 4 bands over 9 stripes, row two the 3
+    /// parked positions over 9 stripes.
+    #[test]
+    fn test_strip_with_halves_adds_the_parked_positions() {
+        let output = temp_path("strip_halves.prn");
+        let palette = Palette::new(PaletteMode::Kcmy, &PaletteSettings { halves: true, ..Default::default() }, 1.0);
+        let strip = StripJob { palette, pitch: Pitch::DEFAULT, pass_rows: None, output: file_output(&output) };
+        run_test_strip(strip).unwrap();
+
+        let bytes = std::fs::read(&output).unwrap();
+        let count = |needle: &[u8]| bytes.windows(needle.len()).filter(|w| *w == needle).count();
+        assert_eq!(count(b"\x1BK"), 7);
+        assert_eq!(count(b"\x1Br"), 6);
+        assert_eq!(count(b"\x1BG0576"), 36 + 27);
         std::fs::remove_file(output).unwrap();
     }
 
