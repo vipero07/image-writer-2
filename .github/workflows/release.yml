@@ -1,0 +1,97 @@
+name: Release
+
+# Pushing a tag like v0.1.0 tests and builds the program for Linux, Windows and
+# macOS, then publishes a GitHub release with the archives attached. The tag
+# must match the version in Cargo.toml.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, test: true, ext: tar.gz }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, test: true, ext: zip }
+          - { os: macos-latest, target: aarch64-apple-darwin, test: true, ext: tar.gz }
+          # Cross-compiled on the Apple silicon runner, so not run there.
+          - { os: macos-latest, target: x86_64-apple-darwin, test: false, ext: tar.gz }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the Cargo.toml version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install serial port dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+
+      - name: Test
+        if: matrix.test
+        run: cargo test --release --target ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          name="iw2_dither-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          bin=iw2_dither
+          if [ "$RUNNER_OS" = Windows ]; then bin=iw2_dither.exe; fi
+          mkdir "$name"
+          cp "target/${{ matrix.target }}/release/$bin" README.md "$name/"
+          if [ "${{ matrix.ext }}" = zip ]; then
+            7z a "$name.zip" "$name" > /dev/null
+          else
+            tar czf "$name.tar.gz" "$name"
+          fi
+          echo "ASSET=$name.${{ matrix.ext }}" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.ASSET }}
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          flags=()
+          # A tag like v0.2.0-rc1 is a pre-release.
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes "${flags[@]}"

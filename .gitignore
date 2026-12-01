@@ -1,0 +1,5 @@
+# Build output
+/target
+
+# Printer bytes written while trying the program
+*.prn

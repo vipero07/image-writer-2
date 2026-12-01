@@ -1,0 +1,11 @@
+[package]
+name = "iw2_dither"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+png = "0.18"
+serialport = "4.5"
