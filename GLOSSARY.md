@@ -4,13 +4,17 @@
 - **Palette**: the eight colours a ribbon prints by default (paper, four bands, three overprints), plus three halves with `--halves`, with any user overrides, in the space dithering works in.
 - **Gamut**: the convex hull of the palette; colours outside it are pulled in before dithering.
 - **Row stream**: an input image delivered one row of RGB at a time.
-- **Stripe**: 8 dithered rows, the unit the print head strikes in graphics mode.
+- **Stripe**: 8 dithered rows (16 at 144 dpi vertical), 1/9 inch, the unit the print head strikes in graphics mode.
+- **Stripe writer**: cuts a stream of dithered rows into stripes and delivers them to a stripe sink, the short last one included. The dither and the calibration chart both write rows to one.
 - **Stripe sink**: consumer of stripes. The printer sink emits ImageWriter bytes; the preview sink draws a PNG.
+- **Dot**: what one dot of the image is: black, one of the three bands, an overprint or a half. Uninked paper is no dot (`None`). Each dot knows the `ESC K` positions it is struck at.
+- **Printer setup**: the pitch, the vertical density and the pass length, which together fix the dot grid, the stripe shape and how passes are cut. The one value the CLI hands to the job and the job to the dither, the chart and the printer.
 - **Pass**: one `ESC K` ribbon position (a band, or with halves a parked position) struck across a whole run of stripes (the whole image by default); the page is retracted before the next.
 - **Gamma**: display gamma the dithering decodes under; 1 means dither encoded values as-is.
 - **Job**: one run of the program: an input, the palette to dither to, and an output (file, serial port or preview).
-- **Pitch**: the horizontal dot density the printer prints graphics at (72 to 160 dpi), chosen with a character-pitch command. Vertical density is always 72 dpi.
-- **Print size**: the dot grid an image prints on, from its pixel size, its dpi and the pitch. Images are resampled to it before dithering.
+- **Pitch**: the horizontal dot density the printer prints graphics at (72 to 160 dpi), chosen with a character-pitch command. Vertical density is separate: see **Interlacing**.
+- **Interlacing**: 144 dpi vertical density, the default. The head strikes each stripe twice per band, the second time with the paper advanced 1/144 inch, so its dots (the odd rows) land between the first pass's (the even rows). `--vertical-dpi 72` is one pass per stripe.
+- **Print size**: the dot grid an image prints on, from its pixel size, its dpi, the pitch and the vertical density. Images are resampled to it before dithering.
 - **Ribbon**: `kcmy` (Apple's cyan, magenta, yellow, black) or `kbry` (blue, red, yellow, black). Both use the same `ESC K` codes, so a ribbon only selects the palette colours.
 - **Overprint**: orange (bands 1 and 2), green (1 and 3) or purple (2 and 3): one dot struck twice, once in each band's pass. Not the printer's `ESC K 4`..`6`; those are the halves.
 - **Test strip**: the calibration chart (`test-strip`): one solid inch-square patch per palette colour, struck with raw `ESC K` codes so its printed colours can be measured and given back as palette overrides.

@@ -4,7 +4,7 @@ mod dither;
 mod input;
 mod job;
 mod palette;
-mod pitch;
+mod setup;
 mod stripe;
 
 fn main() -> anyhow::Result<()> {

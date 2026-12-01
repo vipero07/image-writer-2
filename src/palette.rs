@@ -47,35 +47,78 @@ pub const HALVES: usize = 3;
 /// `ESC K` positions the ribbon is parked at: the bands and the halves.
 pub const POSITIONS: usize = BANDS + HALVES;
 
-/// What a dot is. `0` is black and `1`..=`3` the colour bands. `4`..=`6` are
-/// the overprints (`4` orange, bands 1 and 2; `5` green, bands 1 and 3; `6`
-/// purple, bands 2 and 3), struck twice, once by each band. `7`..=`9` are the
-/// halves, struck once with the ribbon parked between the same pairs of bands
-/// (`7`: 1 and 2, `8`: 1 and 3, `9`: 2 and 3), as `ESC K 4`..`6`. `None` is
-/// uninked paper.
-pub type Band = Option<u8>;
+/// What an inked dot is; `None` (an `Option<Dot>`) is uninked paper.
+///
+/// Bands are struck once at their own `ESC K` position. Overprints are struck
+/// twice, once by each of two bands. Halves are struck once with the ribbon
+/// parked between two bands, at `ESC K 4`..`6`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dot {
+    /// Band 0.
+    Black,
+    /// Bands 1 to 3: yellow, then magenta or red, then cyan or blue.
+    Band1,
+    Band2,
+    Band3,
+    /// Overprint of bands 1 and 2.
+    Orange,
+    /// Overprint of bands 1 and 3.
+    Green,
+    /// Overprint of bands 2 and 3.
+    Purple,
+    /// Half between bands 1 and 2, 1 and 3, 2 and 3.
+    Half12,
+    Half13,
+    Half23,
+}
 
-/// The `ESC K` positions a dot with code `code` is struck at: its band, the
-/// two bands an overprint combines, or the half's parked position.
-pub fn bands_of(code: u8) -> &'static [u8] {
-    match code {
-        0 => &[0],
-        1 => &[1],
-        2 => &[2],
-        3 => &[3],
-        4 => &[1, 2],
-        5 => &[1, 3],
-        6 => &[2, 3],
-        7 => &[4],
-        8 => &[5],
-        9 => &[6],
-        _ => unreachable!("dot codes run from 0 to 9"),
+impl Dot {
+    /// Every dot, in the order the calibration chart prints them.
+    pub const ALL: [Dot; 10] = [
+        Dot::Black,
+        Dot::Band1,
+        Dot::Band2,
+        Dot::Band3,
+        Dot::Orange,
+        Dot::Green,
+        Dot::Purple,
+        Dot::Half12,
+        Dot::Half13,
+        Dot::Half23,
+    ];
+
+    /// The `ESC K` positions this dot is struck at: its band, the two bands
+    /// an overprint combines, or the half's parked position.
+    pub fn positions(self) -> &'static [u8] {
+        match self {
+            Dot::Black => &[0],
+            Dot::Band1 => &[1],
+            Dot::Band2 => &[2],
+            Dot::Band3 => &[3],
+            Dot::Orange => &[1, 2],
+            Dot::Green => &[1, 3],
+            Dot::Purple => &[2, 3],
+            Dot::Half12 => &[4],
+            Dot::Half13 => &[5],
+            Dot::Half23 => &[6],
+        }
+    }
+
+    /// The two colour bands an overprint combines or a half sits between;
+    /// `None` for black and the bands themselves.
+    pub fn inks(self) -> Option<[Dot; 2]> {
+        match self {
+            Dot::Orange | Dot::Half12 => Some([Dot::Band1, Dot::Band2]),
+            Dot::Green | Dot::Half13 => Some([Dot::Band1, Dot::Band3]),
+            Dot::Purple | Dot::Half23 => Some([Dot::Band2, Dot::Band3]),
+            Dot::Black | Dot::Band1 | Dot::Band2 | Dot::Band3 => None,
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct PaletteEntry {
-    pub band: Band,
+    pub dot: Option<Dot>,
     pub rgb: Rgb,
 }
 
@@ -129,52 +172,52 @@ fn overprint(a: Rgb, b: Rgb) -> Rgb {
 /// the three colour bands, then the three overprints, which follow the colour
 /// bands unless overridden. With `halves`, the three halves come last.
 fn reference_colours(mode: PaletteMode, settings: &PaletteSettings) -> Vec<PaletteEntry> {
+    let entry = |dot: Option<Dot>, r, g, b| PaletteEntry { dot, rgb: Rgb::from_u8(r, g, b) };
     let mut bands = match mode {
         PaletteMode::Kcmy => [
-            PaletteEntry { band: None, rgb: Rgb::from_u8(255, 255, 255) },
-            PaletteEntry { band: Some(0), rgb: Rgb::from_u8(20, 20, 20) },
-            PaletteEntry { band: Some(3), rgb: Rgb::from_u8(0, 174, 239) },
-            PaletteEntry { band: Some(2), rgb: Rgb::from_u8(236, 0, 140) },
-            PaletteEntry { band: Some(1), rgb: Rgb::from_u8(255, 242, 0) },
+            entry(None, 255, 255, 255),
+            entry(Some(Dot::Black), 20, 20, 20),
+            entry(Some(Dot::Band3), 0, 174, 239),
+            entry(Some(Dot::Band2), 236, 0, 140),
+            entry(Some(Dot::Band1), 255, 242, 0),
         ],
         PaletteMode::Kbry => [
-            PaletteEntry { band: None, rgb: Rgb::from_u8(255, 255, 255) },
-            PaletteEntry { band: Some(0), rgb: Rgb::from_u8(20, 20, 20) },
-            PaletteEntry { band: Some(3), rgb: Rgb::from_u8(30, 85, 235) },
-            PaletteEntry { band: Some(2), rgb: Rgb::from_u8(225, 30, 30) },
-            PaletteEntry { band: Some(1), rgb: Rgb::from_u8(255, 242, 0) },
+            entry(None, 255, 255, 255),
+            entry(Some(Dot::Black), 20, 20, 20),
+            entry(Some(Dot::Band3), 30, 85, 235),
+            entry(Some(Dot::Band2), 225, 30, 30),
+            entry(Some(Dot::Band1), 255, 242, 0),
         ],
     };
 
-    for entry in &mut bands {
-        let replacement = match entry.band {
+    for e in &mut bands {
+        let replacement = match e.dot {
             None => settings.white,
-            Some(0) => settings.black,
-            Some(1) => settings.band1,
-            Some(2) => settings.band2,
-            Some(3) => settings.band3,
+            Some(Dot::Black) => settings.black,
+            Some(Dot::Band1) => settings.band1,
+            Some(Dot::Band2) => settings.band2,
+            Some(Dot::Band3) => settings.band3,
             Some(_) => None,
         };
         if let Some(rgb) = replacement {
-            entry.rgb = rgb;
+            e.rgb = rgb;
         }
     }
 
-    let ink = |band: u8| bands.iter().find(|e| e.band == Some(band)).expect("every band has a colour").rgb;
+    let ink = |band: Dot| bands.iter().find(|e| e.dot == Some(band)).expect("every band has a colour").rgb;
     let mut entries = bands.to_vec();
-    let overprints = [(4, settings.orange), (5, settings.green), (6, settings.purple)];
-    for (code, replacement) in overprints {
-        let &[first, second] = bands_of(code) else { unreachable!("overprints combine two bands") };
+    let overprints = [(Dot::Orange, settings.orange), (Dot::Green, settings.green), (Dot::Purple, settings.purple)];
+    for (dot, replacement) in overprints {
+        let [first, second] = dot.inks().expect("overprints combine two bands");
         let rgb = replacement.unwrap_or_else(|| overprint(ink(first), ink(second)));
-        entries.push(PaletteEntry { band: Some(code), rgb });
+        entries.push(PaletteEntry { dot: Some(dot), rgb });
     }
     if settings.halves {
-        // A half sits between the same two bands as the overprint 3 below it.
-        let halves = [(7, settings.half12), (8, settings.half13), (9, settings.half23)];
-        for (code, replacement) in halves {
-            let &[first, second] = bands_of(code - 3) else { unreachable!("halves sit between two bands") };
+        let halves = [(Dot::Half12, settings.half12), (Dot::Half13, settings.half13), (Dot::Half23, settings.half23)];
+        for (dot, replacement) in halves {
+            let [first, second] = dot.inks().expect("halves sit between two bands");
             let rgb = replacement.unwrap_or_else(|| half_mix(ink(first), ink(second)));
-            entries.push(PaletteEntry { band: Some(code), rgb });
+            entries.push(PaletteEntry { dot: Some(dot), rgb });
         }
     }
     entries
@@ -225,7 +268,7 @@ impl Palette {
         let entries: Vec<PaletteEntry> = reference
             .iter()
             .map(|e| PaletteEntry {
-                band: e.band,
+                dot: e.dot,
                 rgb: Rgb {
                     r: decode_gamma(e.rgb.r, gamma),
                     g: decode_gamma(e.rgb.g, gamma),
@@ -278,18 +321,18 @@ impl Palette {
         best
     }
 
-    /// Whether this palette can print dots of `band`; the halves only when
-    /// they are enabled.
-    pub fn has(&self, band: Band) -> bool {
-        self.entries.iter().any(|e| e.band == band)
+    /// Whether this palette can print `dot` (`None` is bare paper); the
+    /// halves only when they are enabled.
+    pub fn has(&self, dot: Option<Dot>) -> bool {
+        self.entries.iter().any(|e| e.dot == dot)
     }
 
-    /// The colour a dot of `band` (or bare paper) should be drawn in.
-    pub fn display_rgb(&self, band: Band) -> [u8; 3] {
+    /// The colour `dot` (or bare paper) should be drawn in.
+    pub fn display_rgb(&self, dot: Option<Dot>) -> [u8; 3] {
         let i = self
             .entries
             .iter()
-            .position(|e| e.band == band)
+            .position(|e| e.dot == dot)
             .expect("palette has an entry for paper and every band");
         self.display[i]
     }
@@ -305,6 +348,9 @@ mod tests {
         out[0]
     }
 
+    const OVERPRINTS: [Dot; 3] = [Dot::Orange, Dot::Green, Dot::Purple];
+    const HALVES: [Dot; 3] = [Dot::Half12, Dot::Half13, Dot::Half23];
+
     #[test]
     fn saturated_green_on_kcmy_is_not_pulled_toward_black() {
         let palette = Palette::new(PaletteMode::Kcmy, &PaletteSettings::default(), 1.0);
@@ -317,9 +363,9 @@ mod tests {
     fn overrides_change_display_and_matching() {
         let overrides = PaletteSettings { band1: Some(Rgb::from_u8(10, 20, 30)), ..Default::default() };
         let palette = Palette::new(PaletteMode::Kbry, &overrides, 1.0);
-        assert_eq!(palette.display_rgb(Some(1)), [10, 20, 30]);
+        assert_eq!(palette.display_rgb(Some(Dot::Band1)), [10, 20, 30]);
         let hit = palette.nearest(Rgb::from_u8(10, 20, 30));
-        assert_eq!(hit.band, Some(1));
+        assert_eq!(hit.dot, Some(Dot::Band1));
     }
 
     #[test]
@@ -332,11 +378,11 @@ mod tests {
     }
 
     #[test]
-    fn overprint_codes_combine_the_bands_the_printer_defines() {
-        assert_eq!(bands_of(4), [1, 2]); // orange
-        assert_eq!(bands_of(5), [1, 3]); // green
-        assert_eq!(bands_of(6), [2, 3]); // purple
-        assert_eq!(bands_of(3), [3]);
+    fn overprints_combine_the_bands_the_printer_defines() {
+        assert_eq!(Dot::Orange.positions(), [1, 2]);
+        assert_eq!(Dot::Green.positions(), [1, 3]);
+        assert_eq!(Dot::Purple.positions(), [2, 3]);
+        assert_eq!(Dot::Band3.positions(), [3]);
     }
 
     /// An overprint's colour comes from the two inks it combines, so
@@ -348,14 +394,17 @@ mod tests {
             let base = Palette::new(mode, &PaletteSettings::default(), 1.0);
             let band1 = PaletteSettings { band1: Some(Rgb::from_u8(200, 200, 40)), ..Default::default() };
             let changed = Palette::new(mode, &band1, 1.0);
-            assert_ne!(changed.display_rgb(Some(4)), base.display_rgb(Some(4)), "{mode:?}: orange uses band 1");
-            assert_ne!(changed.display_rgb(Some(5)), base.display_rgb(Some(5)), "{mode:?}: green uses band 1");
-            assert_eq!(changed.display_rgb(Some(6)), base.display_rgb(Some(6)), "{mode:?}: purple doesn't");
+            let orange = Some(Dot::Orange);
+            let green = Some(Dot::Green);
+            let purple = Some(Dot::Purple);
+            assert_ne!(changed.display_rgb(orange), base.display_rgb(orange), "{mode:?}: orange uses band 1");
+            assert_ne!(changed.display_rgb(green), base.display_rgb(green), "{mode:?}: green uses band 1");
+            assert_eq!(changed.display_rgb(purple), base.display_rgb(purple), "{mode:?}: purple doesn't");
 
             let explicit = PaletteSettings { green: Some(Rgb::from_u8(17, 34, 51)), ..band1 };
             let overridden = Palette::new(mode, &explicit, 1.0);
-            assert_eq!(overridden.display_rgb(Some(5)), [17, 34, 51]);
-            assert_eq!(overridden.display_rgb(Some(4)), changed.display_rgb(Some(4)));
+            assert_eq!(overridden.display_rgb(green), [17, 34, 51]);
+            assert_eq!(overridden.display_rgb(orange), changed.display_rgb(orange));
         }
     }
 
@@ -365,9 +414,9 @@ mod tests {
     fn colours_at_an_overprint_are_matched_to_it() {
         for mode in [PaletteMode::Kcmy, PaletteMode::Kbry] {
             let palette = Palette::new(mode, &PaletteSettings::default(), 1.0);
-            for code in 4..=6u8 {
-                let [r, g, b] = palette.display_rgb(Some(code));
-                assert_eq!(palette.nearest(Rgb::from_u8(r, g, b)).band, Some(code), "{mode:?} code {code}");
+            for dot in OVERPRINTS {
+                let [r, g, b] = palette.display_rgb(Some(dot));
+                assert_eq!(palette.nearest(Rgb::from_u8(r, g, b)).dot, Some(dot), "{mode:?} {dot:?}");
             }
         }
     }
@@ -383,13 +432,13 @@ mod tests {
         for mode in [PaletteMode::Kcmy, PaletteMode::Kbry] {
             let off = Palette::new(mode, &PaletteSettings::default(), 1.0);
             let on = Palette::new(mode, &with_halves(PaletteSettings::default()), 1.0);
-            for code in 0..=6u8 {
-                assert!(off.has(Some(code)) && on.has(Some(code)), "{mode:?} code {code}");
-                assert_eq!(off.display_rgb(Some(code)), on.display_rgb(Some(code)), "{mode:?} code {code}");
+            for dot in Dot::ALL.into_iter().filter(|d| !HALVES.contains(d)) {
+                assert!(off.has(Some(dot)) && on.has(Some(dot)), "{mode:?} {dot:?}");
+                assert_eq!(off.display_rgb(Some(dot)), on.display_rgb(Some(dot)), "{mode:?} {dot:?}");
             }
             assert!(off.has(None) && on.has(None));
-            for code in 7..=9u8 {
-                assert!(!off.has(Some(code)) && on.has(Some(code)), "{mode:?} code {code}");
+            for dot in HALVES {
+                assert!(!off.has(Some(dot)) && on.has(Some(dot)), "{mode:?} {dot:?}");
             }
         }
     }
@@ -398,21 +447,22 @@ mod tests {
     /// and sits between its two inks in every channel; an override wins.
     #[test]
     fn halves_sit_between_their_inks_unless_overridden() {
-        assert_eq!((bands_of(7), bands_of(8), bands_of(9)), (&[4][..], &[5][..], &[6][..]));
+        assert_eq!((Dot::Half12.positions(), Dot::Half13.positions(), Dot::Half23.positions()), (&[4][..], &[5][..], &[6][..]));
         for mode in [PaletteMode::Kcmy, PaletteMode::Kbry] {
             let palette = Palette::new(mode, &with_halves(PaletteSettings::default()), 1.0);
-            for (half, [a, b]) in [(7u8, [1u8, 2]), (8, [1, 3]), (9, [2, 3])] {
+            for half in HALVES {
+                let [a, b] = half.inks().unwrap();
                 let (ink_a, ink_b) = (palette.display_rgb(Some(a)), palette.display_rgb(Some(b)));
                 for (c, mixed) in palette.display_rgb(Some(half)).into_iter().enumerate() {
                     let (lo, hi) = (ink_a[c].min(ink_b[c]), ink_a[c].max(ink_b[c]));
-                    assert!((lo..=hi).contains(&mixed), "{mode:?} half {half} channel {c}: {mixed} outside {lo}..={hi}");
+                    assert!((lo..=hi).contains(&mixed), "{mode:?} {half:?} channel {c}: {mixed} outside {lo}..={hi}");
                 }
             }
 
             let explicit = with_halves(PaletteSettings { half13: Some(Rgb::from_u8(9, 8, 7)), ..Default::default() });
             let overridden = Palette::new(mode, &explicit, 1.0);
-            assert_eq!(overridden.display_rgb(Some(8)), [9, 8, 7]);
-            assert_eq!(overridden.display_rgb(Some(7)), palette.display_rgb(Some(7)));
+            assert_eq!(overridden.display_rgb(Some(Dot::Half13)), [9, 8, 7]);
+            assert_eq!(overridden.display_rgb(Some(Dot::Half12)), palette.display_rgb(Some(Dot::Half12)));
         }
     }
 
@@ -422,9 +472,9 @@ mod tests {
     fn colours_at_a_half_are_matched_to_it() {
         for mode in [PaletteMode::Kcmy, PaletteMode::Kbry] {
             let palette = Palette::new(mode, &with_halves(PaletteSettings::default()), 1.0);
-            for code in 7..=9u8 {
-                let [r, g, b] = palette.display_rgb(Some(code));
-                assert_eq!(palette.nearest(Rgb::from_u8(r, g, b)).band, Some(code), "{mode:?} code {code}");
+            for dot in HALVES {
+                let [r, g, b] = palette.display_rgb(Some(dot));
+                assert_eq!(palette.nearest(Rgb::from_u8(r, g, b)).dot, Some(dot), "{mode:?} {dot:?}");
             }
         }
     }

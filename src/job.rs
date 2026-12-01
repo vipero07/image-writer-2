@@ -6,8 +6,8 @@ use crate::chart;
 use crate::dither::dither;
 use crate::input;
 use crate::palette::Palette;
-use crate::pitch::Pitch;
-use crate::stripe::{Preview, Printer, PrinterSetup, StripeSink};
+use crate::setup::PrinterSetup;
+use crate::stripe::{Preview, Printer, StripeSink};
 use anyhow::{bail, Context, Result};
 use std::fs::File;
 use std::io::BufWriter;
@@ -44,14 +44,12 @@ pub struct Job {
     /// Width and height when `input` is headerless RGB.
     pub raw_dims: Option<(usize, usize)>,
     pub palette: Palette,
-    /// Horizontal dot density the printer is set to.
-    pub pitch: Pitch,
+    /// The dot grid to print on and how long a pass over it is. Only
+    /// printer outputs use the pass length.
+    pub setup: PrinterSetup,
     /// Resolution of the input image, so it prints at its true size; `None`
     /// prints one pixel column per dot.
     pub dpi: Option<u32>,
-    /// Rows struck in one ribbon band before the paper is retracted for the
-    /// next; `None` for the whole image. Only printer outputs use it.
-    pub pass_rows: Option<usize>,
     pub output: Output,
 }
 
@@ -60,8 +58,7 @@ pub struct StripJob {
     /// Used for the preview's colours; the chart itself is struck with raw
     /// `ESC K` codes and isn't dithered.
     pub palette: Palette,
-    pub pitch: Pitch,
-    pub pass_rows: Option<usize>,
+    pub setup: PrinterSetup,
     pub output: Output,
 }
 
@@ -70,26 +67,22 @@ pub struct StripJob {
 pub fn run(job: Job) -> Result<()> {
     let stream = input::open(&job.input, job.raw_dims)?;
 
-    // Resample to the printer's dots: its horizontal density is the pitch,
-    // its vertical density is fixed, and the two differ.
-    let (dots, rows) = job.pitch.print_size(stream.width(), stream.height(), job.dpi);
-    if dots > job.pitch.max_dots() {
+    // Resample to the printer's dots.
+    let (dots, rows) = job.setup.print_size(stream.width(), stream.height(), job.dpi);
+    let (max_dots, pitch_dpi) = (job.setup.pitch.max_dots(), job.setup.pitch.dpi());
+    if dots > max_dots {
         bail!(
-            "the image needs {dots} dots across, but a line holds {} at {} dpi; use a higher --pitch or --dpi, or shrink the image",
-            job.pitch.max_dots(),
-            job.pitch.dpi()
+            "the image needs {dots} dots across, but a line holds {max_dots} at {pitch_dpi} dpi; use a higher --pitch or --dpi, or shrink the image"
         );
     }
     let mut stream = input::scaled(stream, dots, rows);
 
-    let setup = PrinterSetup { pitch: job.pitch, pass_rows: job.pass_rows };
-    with_sink(job.output, &job.palette, setup, |sink| dither(&mut *stream, &job.palette, sink))
+    with_sink(job.output, &job.palette, job.setup, |sink| dither(&mut *stream, &job.palette, job.setup, sink))
 }
 
 /// Prints the calibration chart to the chosen output.
 pub fn run_test_strip(job: StripJob) -> Result<()> {
-    let setup = PrinterSetup { pitch: job.pitch, pass_rows: job.pass_rows };
-    with_sink(job.output, &job.palette, setup, |sink| chart::print(sink, job.pitch, &job.palette))
+    with_sink(job.output, &job.palette, job.setup, |sink| chart::print(sink, job.setup, &job.palette))
 }
 
 /// Builds the stripe sink for `output` and hands it to `feed`, which sends
@@ -134,6 +127,9 @@ fn open_serial(serial: &Serial) -> Result<Box<dyn serialport::SerialPort>> {
 mod tests {
     use super::*;
     use crate::palette::{PaletteMode, PaletteSettings};
+    use crate::setup::{Pitch, Vertical};
+
+    const SETUP: PrinterSetup = PrinterSetup { pitch: Pitch::DEFAULT, vertical: Vertical::Standard, pass_rows: None };
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("iw2_job_{}_{name}", std::process::id()))
@@ -145,7 +141,14 @@ mod tests {
 
     /// A job over a raw RGB file at the default pitch, one pixel per dot.
     fn job(input: PathBuf, raw_dims: Option<(usize, usize)>, output: Output) -> Job {
-        Job { input, raw_dims, palette: kcmy(), pass_rows: None, pitch: Pitch::DEFAULT, dpi: None, output }
+        Job {
+            input,
+            raw_dims,
+            palette: kcmy(),
+            setup: SETUP,
+            dpi: None,
+            output,
+        }
     }
 
     fn file_output(path: &PathBuf) -> Output {
@@ -193,11 +196,33 @@ mod tests {
         let output = temp_path("dense.prn");
         std::fs::write(&input, [0u8; 16 * 3]).unwrap();
 
-        let j = Job { pitch: Pitch::from_dpi(144).unwrap(), ..job(input.clone(), Some((1, 16)), file_output(&output)) };
+        let setup = PrinterSetup { pitch: Pitch::from_dpi(144).unwrap(), ..SETUP };
+        let j = Job { setup, ..job(input.clone(), Some((1, 16)), file_output(&output)) };
         run(j).unwrap();
 
         // 16 rows became 8: one stripe, one black pass.
         assert_eq!(std::fs::read(&output).unwrap(), b"\x1BZ\x80\x00\x1Bp\x1BT16\x1Bf\x1BK0\x1BG0001\xFF\r\n");
+        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(output).unwrap();
+    }
+
+    /// At 72 dpi across and 144 down, dots are half as tall as wide, so the
+    /// rows double: 8 rows become one 16 row stripe, struck as two passes of
+    /// the head with the paper shifted 1/144 inch between them.
+    #[test]
+    fn interlaced_vertical_doubles_the_rows_and_strikes_twice() {
+        let input = temp_path("interlaced.rgb");
+        let output = temp_path("interlaced.prn");
+        std::fs::write(&input, [0u8; 8 * 3]).unwrap();
+
+        let setup = PrinterSetup { vertical: Vertical::Interlaced, ..SETUP };
+        let j = Job { setup, ..job(input.clone(), Some((1, 8)), file_output(&output)) };
+        run(j).unwrap();
+
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            b"\x1BZ\x80\x00\x1Bn\x1BT16\x1Bf\x1BK0\x1BG0001\xFF\r\x1BT01\n\x1BG0001\xFF\r\x1BT15\n\x1BT16"
+        );
         std::fs::remove_file(input).unwrap();
         std::fs::remove_file(output).unwrap();
     }
@@ -233,7 +258,11 @@ mod tests {
     #[test]
     fn test_strip_prints_each_band_once_and_retracts_between() {
         let output = temp_path("strip.prn");
-        let strip = StripJob { palette: kcmy(), pitch: Pitch::DEFAULT, pass_rows: None, output: file_output(&output) };
+        let strip = StripJob {
+            palette: kcmy(),
+            setup: SETUP,
+            output: file_output(&output),
+        };
         run_test_strip(strip).unwrap();
 
         let bytes = std::fs::read(&output).unwrap();
@@ -254,7 +283,11 @@ mod tests {
     fn test_strip_with_halves_adds_the_parked_positions() {
         let output = temp_path("strip_halves.prn");
         let palette = Palette::new(PaletteMode::Kcmy, &PaletteSettings { halves: true, ..Default::default() }, 1.0);
-        let strip = StripJob { palette, pitch: Pitch::DEFAULT, pass_rows: None, output: file_output(&output) };
+        let strip = StripJob {
+            palette,
+            setup: SETUP,
+            output: file_output(&output),
+        };
         run_test_strip(strip).unwrap();
 
         let bytes = std::fs::read(&output).unwrap();

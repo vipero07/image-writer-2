@@ -3,7 +3,7 @@
 
 use crate::job::{Flow, Job, Output, Serial, StripJob};
 use crate::palette::{Palette, PaletteMode, PaletteSettings, Rgb};
-use crate::pitch::Pitch;
+use crate::setup::{Pitch, PrinterSetup, Vertical};
 use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Parser, ValueEnum};
 use std::path::PathBuf;
@@ -93,9 +93,13 @@ struct StripArgs {
 /// Where the printer bytes go and how the printer is driven.
 #[derive(ClapArgs)]
 struct PrintingArgs {
-    /// Horizontal dot density in dpi: 72, 80, 96, 107, 120, 136, 144 or 160. Dots are always 1/72 inch apart vertically, so an image is resampled to keep its proportions at other densities
+    /// Horizontal dot density in dpi: 72, 80, 96, 107, 120, 136, 144 or 160. An image is resampled to keep its proportions when this differs from --vertical-dpi
     #[arg(long, default_value_t = Pitch::DEFAULT, value_name = "DPI", value_parser = parse_pitch, help_heading = "Size")]
     pitch: Pitch,
+
+    /// Vertical dot density in dpi: 144 strikes each stripe in two passes, the second with the paper shifted down 1/144 inch so its dots land between the first's, for finer dithering and colour mixing at the cost of twice the line feeds and the paper feeding 1/144 inch accurately; 72 strikes it once
+    #[arg(long, default_value_t = Vertical::DEFAULT, value_name = "DPI", value_parser = parse_vertical, help_heading = "Size")]
+    vertical_dpi: Vertical,
 
     /// Write raw printer bytes to this file [default: out.prn]
     #[arg(short, long, value_name = "FILE", help_heading = "Output")]
@@ -226,12 +230,15 @@ fn parse_pitch(s: &str) -> Result<Pitch, String> {
     })
 }
 
-/// Where to send the bytes, plus the pitch and pass length to drive the
-/// printer with.
+fn parse_vertical(s: &str) -> Result<Vertical, String> {
+    let dpi: u32 = s.parse().map_err(|_| format!("'{s}' is not a number"))?;
+    Vertical::from_dpi(dpi).ok_or_else(|| "choose 72 or 144".to_string())
+}
+
+/// Where to send the bytes, and the printer setup to drive it with.
 struct Printing {
     output: Output,
-    pitch: Pitch,
-    pass_rows: Option<usize>,
+    setup: PrinterSetup,
 }
 
 impl From<PrintingArgs> for Printing {
@@ -261,7 +268,12 @@ impl From<PrintingArgs> for Printing {
             }
         };
 
-        Printing { output, pitch: a.pitch, pass_rows: a.pass_rows.map(|rows| rows as usize) }
+        let setup = PrinterSetup {
+            pitch: a.pitch,
+            vertical: a.vertical_dpi,
+            pass_rows: a.pass_rows.map(|rows| rows as usize),
+        };
+        Printing { output, setup }
     }
 }
 
@@ -291,8 +303,7 @@ impl From<Args> for Job {
             input: a.input,
             raw_dims: a.raw_width.zip(a.raw_height).map(|(w, h)| (w as usize, h as usize)),
             palette: Palette::new(a.mode.into(), &a.palette.into(), a.gamma),
-            pass_rows: printing.pass_rows,
-            pitch: printing.pitch,
+            setup: printing.setup,
             dpi: a.dpi,
             output: printing.output,
         }
@@ -304,8 +315,7 @@ impl From<StripArgs> for StripJob {
         let printing = Printing::from(a.printing);
         StripJob {
             palette: Palette::new(a.mode.into(), &a.palette.into(), 1.0),
-            pass_rows: printing.pass_rows,
-            pitch: printing.pitch,
+            setup: printing.setup,
             output: printing.output,
         }
     }
@@ -326,6 +336,9 @@ pub fn parse() -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palette::Dot;
+
+    const HALVES: [Dot; 3] = [Dot::Half12, Dot::Half13, Dot::Half23];
 
     fn job(args: &[&str]) -> Result<Job, clap::Error> {
         Args::try_parse_from(std::iter::once("iw2_dither").chain(args.iter().copied())).map(Job::from)
@@ -340,9 +353,10 @@ mod tests {
         let j = job(&["a.png", "kcmy"]).unwrap();
         assert!(matches!(&j.output, Output::File { path, buf_size: 65536 } if path == &PathBuf::from("out.prn")));
         assert!(j.raw_dims.is_none());
-        assert_eq!((j.pitch, j.dpi), (Pitch::DEFAULT, None));
+        let setup = j.setup;
+        assert_eq!((setup.pitch, setup.vertical, setup.pass_rows, j.dpi), (Pitch::DEFAULT, Vertical::Interlaced, None, None));
         // kcmy: band 3 is cyan.
-        assert_eq!(j.palette.display_rgb(Some(3)), [0, 174, 239]);
+        assert_eq!(j.palette.display_rgb(Some(Dot::Band3)), [0, 174, 239]);
     }
 
     #[test]
@@ -350,25 +364,25 @@ mod tests {
         let j = job(&["a.rgb", "KBRY", "-o", "x.prn", "--band1", "#102030", "640", "480"]).unwrap();
         assert_eq!(j.raw_dims, Some((640, 480)));
         // kbry (the mode name is case-insensitive): band 3 is blue, band 1 is overridden.
-        assert_eq!(j.palette.display_rgb(Some(3)), [30, 85, 235]);
-        assert_eq!(j.palette.display_rgb(Some(1)), [0x10, 0x20, 0x30]);
+        assert_eq!(j.palette.display_rgb(Some(Dot::Band3)), [30, 85, 235]);
+        assert_eq!(j.palette.display_rgb(Some(Dot::Band1)), [0x10, 0x20, 0x30]);
     }
 
     #[test]
     fn krgb_still_selects_the_kbry_ribbon() {
         // Same ESC K codes as kcmy: 1 yellow, 2 red (magenta), 3 blue (cyan).
         let j = job(&["a.png", "krgb"]).unwrap();
-        assert_eq!(j.palette.display_rgb(Some(1)), [255, 242, 0]);
-        assert_eq!(j.palette.display_rgb(Some(2)), [225, 30, 30]);
-        assert_eq!(j.palette.display_rgb(Some(3)), [30, 85, 235]);
+        assert_eq!(j.palette.display_rgb(Some(Dot::Band1)), [255, 242, 0]);
+        assert_eq!(j.palette.display_rgb(Some(Dot::Band2)), [225, 30, 30]);
+        assert_eq!(j.palette.display_rgb(Some(Dot::Band3)), [30, 85, 235]);
     }
 
     #[test]
     fn overprint_colours_can_be_overridden() {
         let j = job(&["a.png", "kcmy", "--orange", "#ff8000", "--green", "0,128,0", "--purple", "10,20,30"]).unwrap();
-        assert_eq!(j.palette.display_rgb(Some(4)), [255, 128, 0]);
-        assert_eq!(j.palette.display_rgb(Some(5)), [0, 128, 0]);
-        assert_eq!(j.palette.display_rgb(Some(6)), [10, 20, 30]);
+        assert_eq!(j.palette.display_rgb(Some(Dot::Orange)), [255, 128, 0]);
+        assert_eq!(j.palette.display_rgb(Some(Dot::Green)), [0, 128, 0]);
+        assert_eq!(j.palette.display_rgb(Some(Dot::Purple)), [10, 20, 30]);
     }
 
     /// The in-between ribbon positions are an opt-in: the default palette has
@@ -376,22 +390,33 @@ mod tests {
     #[test]
     fn halves_are_opt_in() {
         let off = job(&["a.png", "kcmy"]).unwrap();
-        assert!((7..=9).all(|code| !off.palette.has(Some(code))));
+        assert!(HALVES.iter().all(|&half| !off.palette.has(Some(half))));
 
         let on = job(&["a.png", "kcmy", "--halves", "--half13", "10,20,30"]).unwrap();
-        assert!((7..=9).all(|code| on.palette.has(Some(code))));
-        assert_eq!(on.palette.display_rgb(Some(8)), [10, 20, 30]);
+        assert!(HALVES.iter().all(|&half| on.palette.has(Some(half))));
+        assert_eq!(on.palette.display_rgb(Some(Dot::Half13)), [10, 20, 30]);
 
         assert!(job(&["a.png", "kcmy", "--half12", "10,20,30"]).is_err());
-        assert!(strip(&["kbry", "--halves"]).unwrap().palette.has(Some(9)));
+        assert!(strip(&["kbry", "--halves"]).unwrap().palette.has(Some(Dot::Half23)));
     }
 
     #[test]
     fn pitch_and_dpi_are_validated() {
         let j = job(&["a.png", "kcmy", "--pitch", "144", "--dpi", "300"]).unwrap();
-        assert_eq!((j.pitch.dpi(), j.dpi), (144, Some(300)));
+        assert_eq!((j.setup.pitch.dpi(), j.dpi), (144, Some(300)));
         assert!(job(&["a.png", "kcmy", "--pitch", "100"]).is_err());
         assert!(job(&["a.png", "kcmy", "--dpi", "0"]).is_err());
+    }
+
+    /// 144 dpi down (interlaced) is the default; 72 is the single pass the
+    /// program used to print, and the chart takes the same flag.
+    #[test]
+    fn vertical_dpi_defaults_to_144_and_accepts_72() {
+        assert_eq!(job(&["a.png", "kcmy", "--vertical-dpi", "72"]).unwrap().setup.vertical, Vertical::Standard);
+        assert_eq!(job(&["a.png", "kcmy", "--vertical-dpi", "144"]).unwrap().setup.vertical, Vertical::Interlaced);
+        assert!(job(&["a.png", "kcmy", "--vertical-dpi", "100"]).is_err());
+        assert_eq!(strip(&["kcmy"]).unwrap().setup.vertical, Vertical::Interlaced);
+        assert_eq!(strip(&["kcmy", "--vertical-dpi", "72"]).unwrap().setup.vertical, Vertical::Standard);
     }
 
     #[test]
@@ -422,8 +447,8 @@ mod tests {
 
     #[test]
     fn pass_rows_defaults_to_the_whole_image() {
-        assert_eq!(job(&["a.png", "kcmy"]).unwrap().pass_rows, None);
-        assert_eq!(job(&["a.png", "kcmy", "--pass-rows", "32"]).unwrap().pass_rows, Some(32));
+        assert_eq!(job(&["a.png", "kcmy"]).unwrap().setup.pass_rows, None);
+        assert_eq!(job(&["a.png", "kcmy", "--pass-rows", "32"]).unwrap().setup.pass_rows, Some(32));
     }
 
     /// The calibration chart takes the same ribbon, output, pitch and colour
@@ -431,8 +456,8 @@ mod tests {
     #[test]
     fn test_strip_shares_the_printing_options() {
         let s = strip(&["kbry", "-o", "strip.prn", "--pitch", "144", "--green", "0,128,0", "--serial", "COM4"]).unwrap();
-        assert_eq!(s.pitch.dpi(), 144);
-        assert_eq!(s.palette.display_rgb(Some(5)), [0, 128, 0]);
+        assert_eq!(s.setup.pitch.dpi(), 144);
+        assert_eq!(s.palette.display_rgb(Some(Dot::Green)), [0, 128, 0]);
         assert!(matches!(&s.output, Output::Serial(serial) if serial.port == "COM4"));
         assert!(strip(&["kcmy", "--gamma", "2.2"]).is_err());
         assert!(strip(&["kcmy", "photo.png"]).is_err());

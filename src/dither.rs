@@ -1,14 +1,21 @@
-//! Floyd–Steinberg dithering of a row stream down to ribbon bands, delivered
+//! Floyd–Steinberg dithering of a row stream down to ribbon dots, delivered
 //! to a stripe sink.
 
 use crate::input::RowStream;
-use crate::palette::{Band, Palette, Rgb};
-use crate::stripe::{Stripe, StripeSink};
+use crate::palette::{Dot, Palette, Rgb};
+use crate::setup::PrinterSetup;
+use crate::stripe::{Stripe, StripeSink, StripeWriter};
 use anyhow::{bail, Result};
 
-/// Dithers `stream` to `palette` and hands each stripe to `sink`, then calls
-/// `sink.finish()`. Only the current and next row are held in memory.
-pub fn dither(stream: &mut dyn RowStream, palette: &Palette, sink: &mut dyn StripeSink) -> Result<()> {
+/// Dithers `stream` to `palette` and hands it to `sink` as stripes the shape
+/// `setup` prints, then finishes `sink`. Only the current and next row are
+/// held in memory.
+pub fn dither(
+    stream: &mut dyn RowStream,
+    palette: &Palette,
+    setup: PrinterSetup,
+    sink: &mut dyn StripeSink,
+) -> Result<()> {
     let width = stream.width();
     let height = stream.height();
     if width > Stripe::MAX_WIDTH {
@@ -18,7 +25,7 @@ pub fn dither(stream: &mut dyn RowStream, palette: &Palette, sink: &mut dyn Stri
     let mut raw_row = vec![0u8; width * 3];
     let mut row_a = vec![Rgb::WHITE; width];
     let mut row_b = vec![Rgb::WHITE; width];
-    let mut stripe = Stripe::new(width);
+    let mut stripes = StripeWriter::new(sink, width, setup.stripe_rows());
 
     let mut has_row_a = stream.next_rgb_row(&mut raw_row)?;
     if has_row_a {
@@ -27,33 +34,29 @@ pub fn dither(stream: &mut dyn RowStream, palette: &Palette, sink: &mut dyn Stri
 
     let mut y = 0usize;
     while y < height && has_row_a {
-        stripe.clear();
-        while !stripe.is_full() && y < height && has_row_a {
-            let has_row_b = stream.next_rgb_row(&mut raw_row)?;
-            if has_row_b {
-                palette.load_row(&raw_row, &mut row_b);
-            }
-            dither_row(&mut row_a, has_row_b.then_some(&mut row_b[..]), &palette, stripe.push_row());
-
-            y += 1;
-            std::mem::swap(&mut row_a, &mut row_b);
-            has_row_a = has_row_b;
+        let has_row_b = stream.next_rgb_row(&mut raw_row)?;
+        if has_row_b {
+            palette.load_row(&raw_row, &mut row_b);
         }
-        sink.stripe(&stripe)?;
+        stripes.push_row(|out| dither_row(&mut row_a, has_row_b.then_some(&mut row_b[..]), palette, out))?;
+
+        y += 1;
+        std::mem::swap(&mut row_a, &mut row_b);
+        has_row_a = has_row_b;
     }
 
-    sink.finish()
+    stripes.finish()
 }
 
 /// Dithers `curr` into `out`, pushing each pixel's error right and into
 /// `next` (the row below), if any.
-fn dither_row(curr: &mut [Rgb], mut next: Option<&mut [Rgb]>, palette: &Palette, out: &mut [Band]) {
+fn dither_row(curr: &mut [Rgb], mut next: Option<&mut [Rgb]>, palette: &Palette, out: &mut [Option<Dot>]) {
     let w = curr.len();
 
     for x in 0..w {
         let old = curr[x];
         let chosen = palette.nearest(old);
-        out[x] = chosen.band;
+        out[x] = chosen.dot;
 
         let err_r = old.r - chosen.rgb.r;
         let err_g = old.g - chosen.rgb.g;
@@ -84,6 +87,9 @@ fn dither_row(curr: &mut [Rgb], mut next: Option<&mut [Rgb]>, palette: &Palette,
 mod tests {
     use super::*;
     use crate::palette::{PaletteMode, PaletteSettings};
+    use crate::setup::{Pitch, Vertical};
+
+    const SETUP: PrinterSetup = PrinterSetup { pitch: Pitch::DEFAULT, vertical: Vertical::Standard, pass_rows: None };
 
     struct FlatStream {
         width: usize,
@@ -114,7 +120,7 @@ mod tests {
     /// Records the dots chosen, in order.
     #[derive(Default)]
     struct Collect {
-        dots: Vec<Band>,
+        dots: Vec<Option<Dot>>,
         stripes: usize,
         rows: usize,
         finished: bool,
@@ -140,7 +146,7 @@ mod tests {
     fn run(width: usize, height: usize, gray: u8, palette: &Palette) -> Collect {
         let mut stream = FlatStream { width, height, rgb: [gray; 3], row: 0 };
         let mut sink = Collect::default();
-        dither(&mut stream, palette, &mut sink).unwrap();
+        dither(&mut stream, palette, SETUP, &mut sink).unwrap();
         sink
     }
 
@@ -182,6 +188,16 @@ mod tests {
         assert!(sink.finished);
     }
 
+    /// An interlaced stripe holds 16 rows, so the same image is cut into fewer stripes.
+    #[test]
+    fn interlaced_stripes_are_sixteen_rows() {
+        let mut stream = FlatStream { width: 5, height: 35, rgb: [255; 3], row: 0 };
+        let mut sink = Collect::default();
+        let setup = PrinterSetup { vertical: Vertical::Interlaced, ..SETUP };
+        dither(&mut stream, &palette(PaletteMode::Kcmy, 1.0), setup, &mut sink).unwrap();
+        assert_eq!((sink.stripes, sink.rows), (3, 35)); // 16 + 16 + 3 rows
+    }
+
     #[test]
     fn pure_white_prints_no_ink() {
         let sink = run(8, 8, 255, &palette(PaletteMode::Kbry, 1.0));
@@ -191,7 +207,7 @@ mod tests {
     #[test]
     fn width_beyond_the_escape_code_limit_is_rejected() {
         let mut stream = FlatStream { width: Stripe::MAX_WIDTH + 1, height: 1, rgb: [0; 3], row: 0 };
-        let err = dither(&mut stream, &palette(PaletteMode::Kcmy, 1.0), &mut Collect::default())
+        let err = dither(&mut stream, &palette(PaletteMode::Kcmy, 1.0), SETUP, &mut Collect::default())
             .unwrap_err()
             .to_string();
         assert!(err.contains("resize"), "got: {err}");
@@ -224,7 +240,7 @@ mod tests {
     }
 
     /// Textbook Floyd–Steinberg over the whole image held in memory.
-    fn reference_dots(width: usize, height: usize, rgb: &[u8], palette: &Palette) -> Vec<Band> {
+    fn reference_dots(width: usize, height: usize, rgb: &[u8], palette: &Palette) -> Vec<Option<Dot>> {
         let mut rows: Vec<Vec<Rgb>> = (0..height)
             .map(|y| {
                 let mut row = vec![Rgb::WHITE; width];
@@ -237,7 +253,7 @@ mod tests {
             for x in 0..width {
                 let old = rows[y][x];
                 let chosen = palette.nearest(old);
-                dots.push(chosen.band);
+                dots.push(chosen.dot);
                 let err = [old.r - chosen.rgb.r, old.g - chosen.rgb.g, old.b - chosen.rgb.b];
                 for (dx, dy, weight) in [(1isize, 0usize, 7.0 / 16.0), (-1, 1, 3.0 / 16.0), (0, 1, 5.0 / 16.0), (1, 1, 1.0 / 16.0)] {
                     let (nx, ny) = (x as isize + dx, y + dy);
@@ -267,7 +283,7 @@ mod tests {
             let palette = palette(mode, gamma);
             let mut stream = ImageStream { width, height, rgb: rgb.clone(), row: 0 };
             let mut sink = Collect::default();
-            dither(&mut stream, &palette, &mut sink).unwrap();
+            dither(&mut stream, &palette, SETUP, &mut sink).unwrap();
 
             let expected = reference_dots(width, height, &rgb, &palette);
             assert_eq!(sink.dots.len(), expected.len());
@@ -299,7 +315,7 @@ mod tests {
         let palette = palette(mode, gamma);
         let mut stream = ImageStream { width, height, rgb: rgb.clone(), row: 0 };
         let mut sink = Collect::default();
-        dither(&mut stream, &palette, &mut sink).unwrap();
+        dither(&mut stream, &palette, SETUP, &mut sink).unwrap();
 
         let mut source = vec![Rgb::WHITE; width * height];
         for (y, row) in source.chunks_exact_mut(width).enumerate() {
@@ -357,7 +373,7 @@ mod tests {
                     let palette = Palette::new(mode, &PaletteSettings { halves, ..Default::default() }, gamma);
                     let mut stream = ImageStream { width, height, rgb: rgb.clone(), row: 0 };
                     let mut sink = Collect::default();
-                    dither(&mut stream, &palette, &mut sink).unwrap();
+                    dither(&mut stream, &palette, SETUP, &mut sink).unwrap();
                     let expected = reference_dots(width, height, &rgb, &palette);
                     assert!(sink.dots == expected, "{name} {mode:?} gamma {gamma} halves {halves}: streaming differs from the reference");
                 }

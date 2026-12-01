@@ -6,15 +6,15 @@ Prints images on an Apple ImageWriter II colour ribbon, either Apple's cyan/mage
 
 ```
 image ──► RGB rows ──► fit to dots ──► gamut map ──► Floyd–Steinberg ──► per-pixel band ──► 8-row stripe ──► 1-bit plane per band ──► bytes
- (PNG/JPEG/BMP/raw)   (pitch, --dpi)   (into palette hull)  (one row at a time)  (nearest palette colour)  (8 rows)       (one pass per band)     (file or serial)
+ (PNG/JPEG/BMP/raw)   (pitch, --dpi)   (into palette hull)  (one row at a time)  (nearest palette colour)  (8 or 16 rows)    (one pass per band)     (file or serial)
 ```
 
 1. **Decode to a raster.** PNG, JPEG and BMP are decoded to 8-bit RGB. Raw 24-bit RGB files are read as-is (see [Raw input](#raw-input)). Alpha is composited over white paper.
 2. **Stream rows and fit the printer's dots.** PNGs and raw files are read one row at a time. JPEG and BMP are decoded fully into memory first, then fed row by row. Rows are resampled by area averaging to the printer's dot grid, whose horizontal and vertical densities differ (see [Size and pitch](#size-and-pitch)).
 3. **Map into the gamut.** The ribbon can only approximate colours inside the convex hull of its palette colours (eight, or eleven with `--halves`) (what dithering can average to). Each source colour outside it is moved to the nearest point of the hull, so a colour like saturated green on `kcmy` dithers between cyan and yellow instead of collapsing to black. With `--gamma` set (see [Gamma](#gamma)), source and palette colours are first converted to light intensity, and steps 3 and 4 work on that.
 4. **Quantize with Floyd–Steinberg.** Each pixel is snapped to the nearest palette colour by squared RGB distance. The error is pushed right (7/16) and to the three pixels below (3/16, 5/16, 1/16). Only the current row and the next row are held in memory. Diffusion runs left to right on every row (no serpentine scan).
-5. **Cut into 8-row stripes.** The print head is 8 dots tall in graphics mode, so every 8 dithered rows form one stripe.
-6. **Split into 1-bit planes.** For each ribbon band (0–3) that has at least one dot in the stripe, the stripe becomes one byte per column: one bit per row, top row in the least significant bit (the Technical Reference: bit 0 is the top dot of the column, bit 7 the bottom). A set bit means "strike this dot with this band". Paper-coloured pixels set no bit in any plane; an overprint dot sets its bit in the planes of both its bands.
+5. **Cut into stripes.** The print head is 8 dots tall in graphics mode, 1/9 inch. At 72 dpi vertically (`--vertical-dpi 72`) every 8 dithered rows form one stripe; at the default 144 dpi every 16 do (see [Interlacing](#vertical-density-and-interlacing)).
+6. **Split into 1-bit planes.** For each ribbon band (0–3) that has at least one dot in the stripe, the stripe becomes one byte per column: one bit per row, top row in the least significant bit (the Technical Reference: bit 0 is the top dot of the column, bit 7 the bottom). A set bit means "strike this dot with this band". Paper-coloured pixels set no bit in any plane; an overprint dot sets its bit in the planes of both its bands. A 16-row stripe splits into two such planes per band: row 2k goes to bit k of the first, row 2k+1 to bit k of the second.
 7. **Print one band at a time.** The ribbon is not changed for every stripe. The stripes are kept, and each band is struck across the whole image (a pass) before the page is retracted for the next band. Bands go `ESC K 1`, `2`, `3`, then `0` (yellow, magenta or red, cyan or blue, black): the Technical Reference says to print yellow first so its band isn't contaminated by other inks. The byte stream is:
 
    | Bytes | Meaning |
@@ -23,8 +23,10 @@ image ──► RGB rows ──► fit to dots ──► gamut map ──► Flo
    | `ESC T 16` | Once: line feed of 16/144 inch (8 dots), one stripe |
    | `ESC f` | Once: forward line feeding |
    | `ESC K n` | Per pass: select ribbon band `n` |
-   | `ESC G nnnn` + `width` bytes | Per stripe: graphics, `nnnn` = column count as 4 ASCII digits, then the column data for that band (skipped if the band has no ink in the stripe) |
-   | `CR` `LF` | Per stripe: print the line and advance one stripe |
+   | `ESC G nnnn` + `width` bytes | Per stripe (per head pass): graphics, `nnnn` = column count as 4 ASCII digits, then the column data for that band (skipped if the band has no ink in the pass) |
+   | `CR` `LF` | Per stripe (per head pass): print the line and advance the paper |
+   | `ESC T 01` after `CR`, then `LF` | 144 dpi vertical only: between a stripe's two passes, advance 1/144 inch |
+   | `ESC T 15` after `CR`, then `LF` and `ESC T 16` | 144 dpi vertical only: after the second pass, advance the other 15/144 inch and restore the one-stripe line feed |
    | `ESC r`, one `LF` per stripe, `ESC f` | Between passes: retract the page to the top of the image |
 
 An overprint (orange, green or purple) is made by striking one dot with two bands, one in each band's pass, so overprints cost no extra ribbon changes. See [Palettes](#palettes).
@@ -70,7 +72,7 @@ The port is always opened as 8 data bits, no parity, 1 stop bit. Baud rate must 
 
 Changing the ribbon band for every stripe would wear the mechanism, so the printer strikes one band across the whole image, retracts the page with reverse line feeds, and strikes the next band over the same rows. A photo needs about as many ribbon changes as it has bands (at most 4), not one per stripe.
 
-This needs the paper to feed backwards accurately. The Technical Reference does not guarantee reverse feeding once the bottom edge of a form has left the tractor, or a cut sheet has passed the pressure roller. A SheetFeeder retracts at most 1/2 inch. For that case, `--pass-rows 32` strikes 32 rows (4 stripes, under 1/2 inch) in one band, retracts, and repeats the passes for the next 32 rows; the ribbon then changes once per band per 32 rows. `--pass-rows` accepts any number of rows and rounds down to whole stripes (8 rows each), at least one.
+This needs the paper to feed backwards accurately. The Technical Reference does not guarantee reverse feeding once the bottom edge of a form has left the tractor, or a cut sheet has passed the pressure roller. A SheetFeeder retracts at most 1/2 inch. For that case, `--pass-rows 32` strikes 32 rows (4 stripes at 72 dpi vertically, 2 at 144; under 1/2 inch either way) in one band, retracts, and repeats the passes for the next 32 rows; the ribbon then changes once per band per 32 rows. `--pass-rows` accepts any number of rows and rounds down to whole stripes (8 rows each at 72 dpi vertically, 16 at 144), at least one.
 
 #### USB to RS-232/RS-422 adapters
 
@@ -165,19 +167,25 @@ A `.rgb` file without dimensions is an error.
 
 ### Size and pitch
 
-The printer's dots are not square unless you ask for it. Vertically they are always 1/72 inch apart; horizontally the density is set by a character-pitch command, one of 72, 80, 96, 107, 120, 136, 144 or 160 dpi (ImageWriter II Technical Reference, Table 8-2). `--pitch <DPI>` chooses it (default 72, which makes dots square) and the matching command is sent before the graphics, so the printer is in the density the image was prepared for. A line holds 8 inches of dots: 576 at 72 dpi, 1152 at 144, 1280 at 160. An image that needs more is rejected.
+The printer's dots are not square unless you ask for it. Horizontally the density is set by a character-pitch command, one of 72, 80, 96, 107, 120, 136, 144 or 160 dpi (ImageWriter II Technical Reference, Table 8-2). `--pitch <DPI>` chooses it (default 72) and the matching command is sent before the graphics, so the printer is in the density the image was prepared for. A line holds 8 inches of dots: 576 at 72 dpi, 1152 at 144, 1280 at 160. An image that needs more is rejected. Vertically the density is 144 dpi by default or 72 dpi, set by `--vertical-dpi` (see [below](#vertical-density-and-interlacing)). Dots are square when the two match, for example `--pitch 144` with the default vertical density.
 
 Before dithering, the image is resampled to the printer's dot grid:
 
-- By default each pixel column becomes one dot and rows are scaled by 72/pitch, so the picture keeps its proportions (rows halve at 144 dpi).
-- `--dpi <DPI>` gives the image's own resolution so it prints at its true size: columns scale by pitch/dpi and rows by 72/dpi. A 300 dpi image 8 inches wide and 6 tall comes out as 576 x 432 dots at the default pitch.
+- By default each pixel column becomes one dot and rows are scaled by vertical dpi / pitch, so the picture keeps its proportions (rows double at the defaults, 144 down against 72 across, and halve at `--pitch 144 --vertical-dpi 72`).
+- `--dpi <DPI>` gives the image's own resolution so it prints at its true size: columns scale by pitch/dpi and rows by vertical dpi/dpi. A 300 dpi image 8 inches wide and 6 tall comes out as 576 x 864 dots at the defaults, or 576 x 432 with `--vertical-dpi 72`.
 
 ```
 iw2_dither photo.png kcmy --pitch 144 -o photo.prn
-iw2_dither scan.png kbry --dpi 300 -o scan.prn
+iw2_dither scan.png kbry --dpi 300 --vertical-dpi 72 -o scan.prn
 ```
 
-The resolution stored inside image files is not read; pass `--dpi`. Resampling averages the stored colour values, before any `--gamma` decoding. `--preview` draws one pixel per dot, so at a pitch other than 72 the preview looks squashed vertically compared with the print.
+The resolution stored inside image files is not read; pass `--dpi`. Resampling averages the stored colour values, before any `--gamma` decoding. `--preview` draws one pixel per dot, so unless the pitch and vertical density match the preview looks stretched or squashed compared with the print.
+
+#### Vertical density and interlacing
+
+The head's 8 pins are 1/72 inch apart, so one pass over a stripe prints 72 dpi down. At the default `--vertical-dpi 144` each stripe is 16 rows and the head strikes it twice per ribbon band: first the even rows (one per pin), then, with the paper advanced 1/144 inch, the odd rows, which land halfway between the pins' first dots. The rest of the stripe's 1/9 inch is then fed (15/144 inch) and the line feed restored, so stripes, passes and retracts line up exactly as at 72 dpi.
+
+Dither error then diffuses over twice the rows, and neighbouring dots of different inks can sit half a row apart, which mixes colours more finely than overprinting alone. The cost: twice the line feeds per pass, and the paper has to feed 1/144 inch accurately and repeatably. If you see banding or gaps between the two row sets, or printed dots overlap into mud on your paper, use `--vertical-dpi 72`, which sends the same bytes this program sent before the option existed. `--pass-rows` counts dithered rows, so a 144 dpi stripe is 16 of them.
 
 ### Gamma
 
@@ -200,9 +208,9 @@ Runs the same dithering pipeline as printing, but writes a PNG where every dot i
 ## Limits and caveats
 
 - Images are resampled to the printer's dots (see [Size and pitch](#size-and-pitch)). A line holds 8 inches of dots at most; wider images are rejected.
-- The output sets the pitch, the line feed to one stripe, forward feeding, and no line feed after a carriage return. It sends no printer reset, so the printer should be online with a colour ribbon installed.
+- The output sets the pitch, the line feed to one stripe (briefly 1/144 inch and 15/144 inch within a stripe at 144 dpi vertically), forward feeding, and no line feed after a carriage return. It sends no printer reset, so the printer should be online with a colour ribbon installed.
 - Passes line up through reverse line feeds, so a printer that slips when retracting will show colour fringes.
-- Untested on real hardware. The command codes, the graphics byte layout (bit 0 is the top dot) and the colour and retract behaviour follow the ImageWriter II Technical Reference, but nothing has been printed. The reference defines only the cyan/magenta/yellow/black ribbon (`ESC K 0` black, `1` yellow, `2` magenta, `3` cyan); `kbry` is assumed to answer to the same codes, with blue in place of cyan and red in place of magenta.
+- Untested on real hardware. The command codes, the graphics byte layout (bit 0 is the top dot) and the colour and retract behaviour follow the ImageWriter II Technical Reference, but nothing has been printed. That includes the 1/144 inch `ESC T` feeds behind the default 144 dpi vertical density: whether the printer's paper feed lands them accurately enough is unmeasured, and `--vertical-dpi 72` avoids them. The reference defines only the cyan/magenta/yellow/black ribbon (`ESC K 0` black, `1` yellow, `2` magenta, `3` cyan); `kbry` is assumed to answer to the same codes, with blue in place of cyan and red in place of magenta.
 
 ## Source layout
 
@@ -211,11 +219,11 @@ Runs the same dithering pipeline as printing, but writes a PNG where every dot i
 | `cli` | Flags and their conflict rules; produces one `Job`. |
 | `job` | Runs a `Job`: opens the input, fits it to the printer's dots, builds the file, serial or preview stripe sink, and dithers into it. |
 | `input` | Opening a file as rows of RGB: raw, PNG (streamed), other formats (decoded whole), alpha over white; area-averaging resampler. |
-| `pitch` | The printer's horizontal densities, the fixed vertical one, and the dot grid an image of a given size and dpi prints on. |
-| `palette` | Reference colours for both ribbons, overrides, strike order, gamma decoding, the reachable gamut (`palette/gamut`), nearest colour. |
-| `dither` | Floyd–Steinberg over a row stream, delivering stripes to a sink. |
+| `setup` | `PrinterSetup`: the horizontal pitch, the vertical density (72, or 144 by interlacing two passes) and the pass length; the dot grid an image of a given size and dpi prints on; stripe geometry. |
+| `palette` | Reference colours for both ribbons, the `Dot` type (bands, overprints, halves) and the `ESC K` positions each is struck at, overrides, strike order, gamma decoding, the reachable gamut (`palette/gamut`), nearest colour. |
+| `dither` | Floyd–Steinberg over a row stream, pushing rows into a `StripeWriter`. |
 | `chart` | The calibration chart: one solid patch per palette colour, struck with raw `ESC K` codes. |
-| `stripe` | The 8-row `Stripe`, and its sinks: `Printer` (ImageWriter bytes) and `Preview` (PNG). |
+| `stripe` | The `Stripe` of dithered rows, the `StripeWriter` that cuts a row stream into stripes, and the stripe sinks: `Printer` (ImageWriter bytes) and `Preview` (PNG). |
 
 ## License
 

@@ -4,61 +4,54 @@
 //! half really looks like, to give back as `--band1`.., `--orange`.. and
 //! `--half12`..
 
-use crate::palette::{Band, Palette};
-use crate::pitch::{Pitch, VERTICAL_DPI};
-use crate::stripe::{Stripe, StripeSink};
+use crate::palette::{Dot, Palette};
+use crate::setup::PrinterSetup;
+use crate::stripe::{StripeSink, StripeWriter};
 use anyhow::Result;
-
-/// The squares in order: paper, black, bands 1 to 3, the orange, green and
-/// purple overprints, then the three halves. A palette without halves skips
-/// the last three.
-const ORDER: [Band; 11] =
-    [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), Some(8), Some(9)];
+use std::iter;
 
 /// Squares per row: an 8 inch line holds eight one-inch squares at any pitch.
 const PER_ROW: usize = 8;
 
-/// The squares `palette` can print, in chart order.
-pub fn patches(palette: &Palette) -> Vec<Band> {
-    ORDER.into_iter().filter(|&code| palette.has(code)).collect()
+/// The squares `palette` can print, in chart order: paper, black, bands 1 to
+/// 3, the orange, green and purple overprints, then the three halves (which a
+/// palette without halves skips).
+fn patches(palette: &Palette) -> Vec<Option<Dot>> {
+    iter::once(None).chain(Dot::ALL.map(Some)).filter(|&dot| palette.has(dot)).collect()
 }
 
 /// Sends the chart to `sink`, then finishes it. Each patch is an inch wide
-/// at `pitch` and an inch tall, laid out left to right in rows of eight with
-/// a gap between rows.
-pub fn print(sink: &mut dyn StripeSink, pitch: Pitch, palette: &Palette) -> Result<()> {
-    let patch_width = pitch.dpi() as usize;
-    let mut stripe = Stripe::new(patch_width * PER_ROW);
-    let patches = patches(palette);
+/// at `setup`'s pitch and an inch tall, laid out left to right in rows of
+/// eight with a gap of one stripe between rows.
+pub fn print(sink: &mut dyn StripeSink, setup: PrinterSetup, palette: &Palette) -> Result<()> {
+    let patch_width = setup.pitch.dpi() as usize;
+    let inch_rows = setup.vertical.dpi() as usize;
+    let mut stripes = StripeWriter::new(sink, patch_width * PER_ROW, setup.stripe_rows());
 
-    for (i, row) in patches.chunks(PER_ROW).enumerate() {
+    for (i, row) in patches(palette).chunks(PER_ROW).enumerate() {
         if i > 0 {
-            // One stripe of paper between rows.
-            stripe.clear();
-            while !stripe.is_full() {
-                stripe.push_row().fill(None);
+            for _ in 0..setup.stripe_rows() {
+                stripes.push_row(|dots| dots.fill(None))?;
             }
-            sink.stripe(&stripe)?;
         }
-        for _ in 0..VERTICAL_DPI as usize / Stripe::HEIGHT {
-            stripe.clear();
-            while !stripe.is_full() {
-                let dots = stripe.push_row();
+        for _ in 0..inch_rows {
+            stripes.push_row(|dots| {
                 dots.fill(None);
                 for (patch, cells) in row.iter().zip(dots.chunks_mut(patch_width)) {
                     cells.fill(*patch);
                 }
-            }
-            sink.stripe(&stripe)?;
+            })?;
         }
     }
-    sink.finish()
+    stripes.finish()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::palette::{PaletteMode, PaletteSettings};
+    use crate::setup::{Pitch, Vertical};
+    use crate::stripe::Stripe;
 
     fn palette(halves: bool) -> Palette {
         Palette::new(PaletteMode::Kcmy, &PaletteSettings { halves, ..Default::default() }, 1.0)
@@ -69,8 +62,8 @@ mod tests {
     #[derive(Default)]
     struct Collect {
         stripes: Vec<(usize, usize)>,
-        /// Codes down the middle of each square of each patch row (a blank row gives all `None`).
-        patch_rows: Vec<Vec<Band>>,
+        /// Dots down the middle of each square of each patch row (a blank row gives all `None`).
+        patch_rows: Vec<Vec<Option<Dot>>>,
         finished: bool,
     }
 
@@ -79,9 +72,9 @@ mod tests {
             self.stripes.push((stripe.width(), stripe.rows().len()));
             assert!(stripe.rows().iter().all(|row| row == &stripe.rows()[0]), "rows differ within a stripe");
             let square = stripe.width() / PER_ROW;
-            let codes: Vec<Band> = (0..PER_ROW).map(|i| stripe.rows()[0][i * square + square / 2]).collect();
-            if self.patch_rows.last() != Some(&codes) {
-                self.patch_rows.push(codes);
+            let dots: Vec<Option<Dot>> = (0..PER_ROW).map(|i| stripe.rows()[0][i * square + square / 2]).collect();
+            if self.patch_rows.last() != Some(&dots) {
+                self.patch_rows.push(dots);
             }
             Ok(())
         }
@@ -91,20 +84,36 @@ mod tests {
         }
     }
 
+    /// The first eight squares: paper, black, bands 1 to 3 and the overprints.
+    const FIRST_ROW: [Option<Dot>; 8] = [
+        None,
+        Some(Dot::Black),
+        Some(Dot::Band1),
+        Some(Dot::Band2),
+        Some(Dot::Band3),
+        Some(Dot::Orange),
+        Some(Dot::Green),
+        Some(Dot::Purple),
+    ];
+
     /// One inch square patches in the documented order, filling the line, at
-    /// every pitch.
+    /// every pitch and vertical density.
     #[test]
     fn patches_are_inch_squares_in_order() {
         for pitch in Pitch::ALL {
-            let mut sink = Collect::default();
-            print(&mut sink, pitch, &palette(false)).unwrap();
+            for vertical in [Vertical::Standard, Vertical::Interlaced] {
+                let mut sink = Collect::default();
+                print(&mut sink, PrinterSetup { pitch, vertical, pass_rows: None }, &palette(false)).unwrap();
 
-            assert_eq!(sink.stripes.len(), 9, "{pitch}: 72 rows are 9 stripes");
-            assert!(sink.stripes.iter().all(|&(w, rows)| w == pitch.dpi() as usize * 8 && rows == 8));
-            assert_eq!(sink.stripes[0].0, pitch.max_dots(), "{pitch}: fills the line");
-            let expected = [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)];
-            assert_eq!(sink.patch_rows, vec![expected.to_vec()], "{pitch}");
-            assert!(sink.finished);
+                assert_eq!(sink.stripes.len(), 9, "{pitch}: an inch is 9 stripes");
+                assert!(sink
+                    .stripes
+                    .iter()
+                    .all(|&(w, rows)| w == pitch.dpi() as usize * 8 && rows == vertical.stripe_rows()));
+                assert_eq!(sink.stripes[0].0, pitch.max_dots(), "{pitch}: fills the line");
+                assert_eq!(sink.patch_rows, vec![FIRST_ROW.to_vec()], "{pitch}");
+                assert!(sink.finished);
+            }
         }
     }
 
@@ -116,14 +125,15 @@ mod tests {
         assert_eq!(patches(&palette(true)).len(), 11);
 
         let mut sink = Collect::default();
-        print(&mut sink, Pitch::DEFAULT, &palette(true)).unwrap();
+        let setup = PrinterSetup { pitch: Pitch::DEFAULT, vertical: Vertical::DEFAULT, pass_rows: None };
+        print(&mut sink, setup, &palette(true)).unwrap();
         assert_eq!(sink.stripes.len(), 9 + 1 + 9);
         assert_eq!(
             sink.patch_rows,
             vec![
-                vec![None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)],
+                FIRST_ROW.to_vec(),
                 vec![None; 8],
-                vec![Some(7), Some(8), Some(9), None, None, None, None, None],
+                vec![Some(Dot::Half12), Some(Dot::Half13), Some(Dot::Half23), None, None, None, None, None],
             ]
         );
     }
