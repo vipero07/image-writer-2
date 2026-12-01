@@ -26,7 +26,7 @@ jobs:
           # Cross-compiled on the Apple silicon runner, so not run there.
           - { os: macos-latest, target: x86_64-apple-darwin, test: false, ext: tar.gz }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check the tag matches the Cargo.toml version
         shell: bash
@@ -71,7 +71,7 @@ jobs:
           fi
           echo "ASSET=$name.${{ matrix.ext }}" >> "$GITHUB_ENV"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: ${{ env.ASSET }}
@@ -81,7 +81,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
