@@ -191,3 +191,7 @@ Runs the same dithering pipeline as printing, but writes a PNG where every dot i
 | `dither` | Floyd–Steinberg over a row stream, delivering stripes to a sink. |
 | `chart` | The calibration chart: one solid patch per palette colour, struck with raw `ESC K` codes. |
 | `stripe` | The 8-row `Stripe`, and its sinks: `Printer` (ImageWriter bytes) and `Preview` (PNG). |
+
+## License
+
+MIT; see `LICENSE`. The photos in `tests/data` are public domain or CC0 and are credited in `tests/data/README.md`.

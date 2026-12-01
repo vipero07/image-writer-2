@@ -63,7 +63,7 @@ jobs:
           bin=iw2_dither
           if [ "$RUNNER_OS" = Windows ]; then bin=iw2_dither.exe; fi
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/$bin" README.md "$name/"
+          cp "target/${{ matrix.target }}/release/$bin" README.md LICENSE "$name/"
           if [ "${{ matrix.ext }}" = zip ]; then
             7z a "$name.zip" "$name" > /dev/null
           else
